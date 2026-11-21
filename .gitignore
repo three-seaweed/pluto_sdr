@@ -1,0 +1,52 @@
+# å¤§ä½“ç§¯/ç¬¬ä¸‰æ–¹/ä¸´æ—¶å†…å®¹ä¸€å¾‹ä¸è¿›ç‰ˆæœ¬åº“
+hdl/
+no-OS/
+v22_extract/
+ref_soc/
+sim/
+xsim.dir/
+.Xil/
+.research/
+testparse_proj/
+AD-FMCOMMS3-EBZ Design Support Package/
+mlk_hdl_port/
+__pycache__/
+test_ws/_archive/
+*.log
+*.zip
+*.pdf
+*.dmp
+*.jou
+*.str
+vivado*.backup*
+
+# ÁÙÊ± Vivado ¹¤³ÌÓë±»È¡´úµÄÊµÑé×Ê²ú
+test_ws/probe_proj/
+test_ws/q2/
+test_ws/app_src/
+test_ws/app_src3/
+*.xpr
+
+# bring-up ½×¶ÎµÄ Vitis ¹¤×÷ÇøÓë XSA Õ¹¿ªÄ¿Â¼£¨º¬ÕûÌ× BSP£¬¿ÉÔÙÉú£©
+test_ws/vitis_ws*/
+test_ws/xsa_x/
+test_ws/xsa3_x/
+test_ws/app_src*/
+test_ws/probe_proj/
+test_ws/q2/
+*.xsa
+*.bit
+*.elf
+!test_ws/ad9361_l5.elf.bak
+
+# bring-up Vivado ¹¤³Ì»º´æ£¨¿ÉÔÙÉú£©
+test_ws/stage1_proj/
+test_ws/stage2_proj/
+test_ws/stage3_proj/
+
+# ¹¤¾ßÁ´¸±±¾ÓëÁÙÊ±·şÎñÆ÷ÎÄ¼ş£¨ÓÃÏµÍ³°²×°µÄ Vitis ¼´¿É£©
+test_ws/toolbin/
+test_ws/tmp/
+xvlog.pb
+testparse.tcl
+test_baud.tcl
