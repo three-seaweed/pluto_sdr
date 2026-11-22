@@ -130,3 +130,24 @@ IIO 基线 → ad9361-iiostream → gr-iio，按《GNU_Radio_AD9361_软件环境
 7. **【2026-11-22 重大更正】FCLK0"未使能"是误诊，`|=0x01000000` 补丁是错误**：FPGA0_CLK_CTRL(0xF8000170) **没有独立 EN 位，bit24 属 DIVISOR1 字段[26:20]**；FCLK0 门控在 APER_CLK_CTRL(0xF8000124)，ps7_init 每次都会写 0x0C200003（含 GP0 门控）。`|=0x01000000` 实际把 DIVISOR1 从 2 改成 18 → FCLK0 从 100MHz 掉到 11.11MHz → AXI/HP 慢 9× → RX dump 变宽带噪声、elf 下载错位、应用跑飞（11-21 深夜至 11-22 上午全部"神秘故障"的总根因）。正确值：`0x00200500`（DIV0=5 DIV1=2 → 100MHz），已在 ps7_init.tcl 固化。DIVISOR1 字段实证：0x00100500→200M、0x00200500→100M、0x00400500→50M。BD 缺 `PCW_EN_CLK0_PORT` 的描述仍然成立（补丁方式错了，应改 BD 的 FREQMHZ 而非置 bit24）。
 8. **缺 ps7_post_config（2026-11-20 确认真根因，已修复）**：JTAG 启动流程里 ps7_init 之后必须调用 ps7_post_config()（写 SLCR 0xF8000900=0xF 使能 PS-PL 电平移位器）。FSBL 启动会自动做，纯 JTAG 流程不会。已确认旧脚本从未调用 → PS↔PL AXI 接口断，UART 正常、AXI 全挂、DAP 连带锁死。修复后验证：sysid 读到 0x00010161，AXI 全通。
 9. **L3 进展（2026-11-20 11:25）**：AD9361 SPI 已工作——RF PLL/ADC 122.88MHz 锁定（cf-ad9361-lpc Successfully initialized），PRODUCT_ID 读取正常。遗留两个问题：① I2C 全地址 TXABRT（SR=0xd0，0x08-0x77 无 ACK，含 EEPROM 0x50）→ axi_iic iic_main→R7/U7 走线/方向存疑，不阻塞 AD9361；② ad9361_dig_tune_delay TX 调谐全部 32 组延迟失败 → PL→AD9361 的 TX LVDS 数据口（TX 数据线对/TX_CLK/TXNRX 极性）需核对 XDC §4.4 映射。
+
+## STEP 4.5 — L6 RX 真实信号接收（2026-11-22 新增）
+硬件条件：TX1_RX1 通路已接 2.4G 天线（6dBi）。RX1 通道真实接收空中信号。
+
+### 判据（沿用基准 v2.0 铁律：黄金流程下载，禁手工 SLCR 补丁）
+| 层 | 验证 | 判据 |
+|---|---|---|
+| L6a RSSI/本底 | 读 RX1 RSSI 与频谱 dump | RSSI 数值随天线存在而变化（拔天线应下降）；dump 频谱本底无宽带噪声 |
+| L6b 空中信号 | 2.4G ISM 频段（WiFi/BT）扫频 dump | 在 2.4GHz 对应基带频偏处可见能量隆起（WiFi 信道间隔 5/20MHz）|
+| L6c 模拟单音注入 | 若有信号源：2.4GHz+100kHz CW | FFT 出现对应频偏单音，幅度随距离/增益变化 |
+
+### 执行要点
+1. 板卡不重新上下电：沿用当前 PASS 状态，或按基准 v2.0 回归步骤重新下载（黄金流程）。
+2. RX 频率设 2.4GHz ISM 段（如 2412/2437/2462MHz WiFi 1/6/11 信道），rx_lo 通过 TX/RX 共用或独立 LO 按 fmcomms2 结构确认。
+3. 数据采集沿用 L5 的 DAC/ADC DMA dump + test_ws/l5_fft*.py 脚本链，dump 到 DDR 后 PC 侧 FFT。
+4. GC：rx_mode 含 RF 增益控制，先用 manual gain（如 30dB）排除 AGC 干扰；对比天线 vs 50Ω 端接的本底差。
+5. 预期陷阱：若无外部源，2.4G 空中信号可能弱——先以 L6a 本底/AGC 读数 PASS 即可收官，L6b 为加分项。
+
+### 工程整理（2026-11-22 完成，commit 3c33df9）
+- 根目录只保留工程（hdl/ no-OS/ scripts/ test_ws/）与 AI 交互文档（*.md）；
+- AD9361 资料/板厂例程/构建日志/旧仿真工程/旧移植工作区 → `_ref/` 分类归档（不进 git）。
