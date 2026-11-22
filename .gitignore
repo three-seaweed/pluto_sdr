@@ -50,3 +50,6 @@ test_ws/tmp/
 xvlog.pb
 testparse.tcl
 test_baud.tcl
+
+# 归档参考资料（数据手册/板厂例程/旧日志/旧工程，2026-11-22 整理）
+_ref/
