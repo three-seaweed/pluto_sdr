@@ -58,6 +58,21 @@ log "ps7_init took [expr [clock seconds]-$t1] sec"
 ps7_post_config
 log "post_config OK"
 
+# -- MLK 板必需：ps7_init 不开 FCLK0/GP0，必须显式补丁（2026-11-21 教训）--
+proc l4_mrd {addr} { return 0x[lindex [split [string trim [mrd -force $addr]]] end] }
+set av [l4_mrd 0xF8000170]
+log "FCLK0 before: $av"
+if {($av & 0x01000000) == 0} {
+    mwr -force 0xF8000170 0x03000500
+    log "FCLK0 patched: [l4_mrd 0xF8000170]"
+}
+set ap [l4_mrd 0xF8000124]
+if {($ap & 0x00400000) == 0} {
+    mwr -force 0xF8000124 [expr $ap | 0x00400000]
+    log "GP0 clock patched: [l4_mrd 0xF8000124]"
+}
+log "CLK_STATUS: [l4_mrd 0xF800006C]"
+
 log "---- dow elf + con ----"
 set r [catch {targets -set -filter {name =~ "*Cortex-A9 MPCore #0*"}} e]
 if {$r} { log "WARN A9 select: $e" }
