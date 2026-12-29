@@ -411,7 +411,8 @@ def _mk_readout():
             # ---- 校准 / 幅度信息 ----
             p.setPen(QtGui.QColor(COL_DIM))
             p.setFont(Qt.QFont('Sans', 10))
-            info = '%s | 校准: %s | |e| %.4g  门限 %.4g' % (
+            info = '%s | %s | 校准: %s | |e| %.4g  门限 %.4g' % (
+                ('近场 γ=%.2f' % pr.nf_gamma) if pr.track_mode == 'nearfield' else '相位雷达',
                 app.p.scale, ('有' if c.cal is not None else '无'), c.a_sm, c.thr_lo if np.isfinite(c.thr_lo) else 0.0)
             p.drawText(QtCore.QRect(370, 62, w - 380, 22), int(Qt.Qt.AlignLeft | Qt.Qt.AlignVCenter), info)
             p.setPen(QtGui.QColor(COL_WARN if app.last_event else COL_DIM))
@@ -815,7 +816,7 @@ def parse_motion(s):
 class App(object):
     def __init__(self, a):
         self.a = a
-        self.p = tb.Params(fc_hz=a.freq, ant_sep_cm=a.ant_sep)
+        self.p = tb.Params(fc_hz=a.freq, ant_sep_cm=a.ant_sep, track_mode=a.track)
         self.p.scale = a.scale
         self.p.base_note = a.base_note
         self.p.cm_per_semitone = a.cm_per_semitone
@@ -1494,6 +1495,8 @@ def parse_args(argv=None):
     ap.add_argument('--gap', type=float, default=3.0, help='两次辐射之间的静默间隔 s')
     ap.add_argument('--total', type=float, default=1800.0, help='会话辐射总时长上限 s（准则 R6：≤1800/天）')
     ap.add_argument('--ant-sep', type=float, default=8.0, help='TX1 与 RX1 天线座间距 cm')
+    ap.add_argument('--track', choices=['auto', 'nearfield', 'phase'], default='auto',
+                    help='跟踪模式：auto=<1GHz 用近场耦合幅度模式，>=1GHz 用相位解缠模式')
     ap.add_argument('--uri', default=None, help='iiod 地址（默认自动探测 192.168.2.10:30431）')
     ap.add_argument('--port', default=None, help='板卡串口（默认 COM9）')
     ap.add_argument('--ref', choices=['direct', 'wireless', 'wired', 'self', 'none'], default='direct',

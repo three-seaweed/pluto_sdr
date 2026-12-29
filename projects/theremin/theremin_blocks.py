@@ -68,10 +68,17 @@ SCALE_ORDER = ['free', 'major', 'chromatic', 'pentatonic']
 class Params:
     """可运行时修改的参数集（GUI 按键 / CLI）。长度单位 cm，时间 s。"""
 
-    def __init__(self, fc_hz=2477e6, ant_sep_cm=8.0):
+    def __init__(self, fc_hz=2477e6, ant_sep_cm=8.0, track_mode='auto'):
         self.lam = C0 / fc_hz                      # 波长 (m)
         self.ant_sep_cm = ant_sep_cm               # TX1 与 RX1 天线座间距
         self.fs_n = 1000.0                         # 窄带采样率
+        if track_mode == 'auto':
+            self.track_mode = 'nearfield' if fc_hz < 1e9 else 'phase'
+        else:
+            self.track_mode = track_mode
+        # —— 近场幅度/耦合模式参数（<1 GHz 如 433 MHz：手距 2–30 cm 为电抗近场，相位仅转 ~20°，幅度跨越 10+ 倍）——
+        self.nf_gamma = 2.0                        # |E| = a_cal * (l2(x_cal)/l2(x))^nf_gamma；按 A 两点标定自动拟合
+        self.nf_vel_win = 0.080                    # 近场速度平滑窗口 (s)：v = -dx/dt
         # —— 杂波对消 / 检测 ——
         self.tau_c_absent = 0.30
         self.tau_c_present = 600.0                 # 有目标时近似冻结（τ 很长），静止的手不会被吸进杂波图
@@ -122,6 +129,13 @@ class Params:
         self.invert_x = False                      # 手远离时相位符号与预期相反时置 True
         # —— radar 模式显示门限 ——
         self.fd_motion = 2.0 * (self.v_motion_cm_s / 100.0) / self.lam
+        if self.track_mode == 'nearfield':
+            # 近场模式下慢漂移跟踪，严禁快速吞掉正在靠近的手；实测单通道底噪 -52 dBc，门限取合理倍数
+            self.tau_c_absent = 30.0
+            self.k_nf = 4.0
+            self.k_res = 3.5
+            self.thr_ratio = 1.5
+            self.t_abs = 0.12
 
     def path_l2(self, d_cm):
         """手在两天线中点垂线上、距中点 d_cm 时的半路径长 (cm)：sqrt(d²+(s/2)²)。"""
@@ -190,6 +204,7 @@ class EchoTrackerCore:
         self.phi = 0.0
         self.fd_prev = 0.0
         self.fd_win = []                           # [(n, fd_i)]
+        self.x_hist = collections.deque()          # 近场模式速度窗口：[(n, x_cm)]
         self.fd = 0.0
         self.n = 0
         self.x_off = 0.0
@@ -269,6 +284,23 @@ class EchoTrackerCore:
         3 cm 造成的绝对距离整体偏移。只平移绝对零点（x_off），不动相位连续性与解缠状态；
         幅度-距离模型的参考位置随之变化，r̂ 重采以吸收偏差。"""
         p = self.p
+        if p.track_mode == 'nearfield':
+            if self.cal is None:
+                self.cal_msg = '标定失败：请先在 %.0f cm 处按 C 完成第一点校准' % p.x_cal_cm
+                return
+            if self.state != 1 or self.a_sm <= 0.0:
+                self.cal_msg = '标定失败：当前没有稳定检测到手'
+                return
+            if d_cm > p.x_cal_cm + 1.0 and self.a_sm < self.cal['a'] * 0.92:
+                gamma = math.log(self.cal['a'] / self.a_sm) / math.log(p.path_l2(d_cm) / p.path_l2(p.x_cal_cm))
+                p.nf_gamma = min(max(gamma, 0.5), 5.0)
+                self.x_trk = float(d_cm)
+                self.x_prev = float(d_cm)
+                self.cal_msg = '已两点标定（%.1f cm）：近场衰减指数 γ=%.2f' % (d_cm, p.nf_gamma)
+                self.events.append((self.n, 'anchor'))
+            else:
+                self.cal_msg = '标定失败：请把手移到距天线 >%.0f cm 且回波低于校准点处再按 A' % (p.x_cal_cm + 1.0)
+            return
         if self.cal is None:
             self.cal_msg = '锚定失败：未校准（先在 3 cm 处按 C 校准；相对模式请用归零）'
             return
@@ -323,11 +355,29 @@ class EchoTrackerCore:
         self.cal_msg = '已清除校准（相对模式）'
 
     def _apply_cal(self):
-        # 只用窗口的后 0.6 s：允许用户前 0.4 s 还在往位置上放。并检验"手确实静止"——
-        # 校准期间手在动的话，记下的幅度/相位是垃圾，之后近区锚定会乱跳
-        a = np.array([v[0] for v in self.cal_buf[-600:]])
-        e = np.array([v[1] for v in self.cal_buf[-600:]])
+        p = self.p
+        # 只用窗口的后 0.6 s：允许用户前 0.4 s 还在往位置上放。并检验"手确实静止"
+        buf = self.cal_buf[-600:]
+        a = np.array([v[0] for v in buf])
+        e = np.array([v[1] for v in buf])
         u = e / (np.abs(e) + 1e-30)
+        if p.track_mode == 'nearfield':
+            if float(np.mean(a)) <= 0.0 or float(np.std(a)) > 0.20 * float(np.mean(a)):
+                self.cal_msg = '校准失败：这 1 秒内手在动或回波不稳。请手掌停在 %.0f cm 处不动后再按 C' % p.x_cal_cm
+                self.events.append((self.n, 'calfail'))
+                return
+            self.cal = {'a': float(np.median(a)), 'phi': float(np.angle(np.sum(u)))}
+            self.a_near = self.cal['a'] / p.a_near_div
+            self.r_init = False
+            self.x_trk = float('nan')
+            self.re_pending = False
+            self.re_had_ref = False
+            self.t_still_run = 0.0
+            self.x_off_init = True
+            self.cal_msg = '校准成功 |E|=%.4g（%.0f cm 处，近场模式 γ=%.2f；可移到已知距离按 A 精调斜率）' % (
+                self.cal['a'], p.x_cal_cm, p.nf_gamma)
+            self.events.append((self.n, 'cal'))
+            return
         if abs(np.sum(u)) / len(u) < 0.985 or float(np.std(a)) > 0.15 * float(np.mean(a)):
             self.cal_msg = '校准失败：这 1 秒内手在动或回波不稳。请手掌停在 3 cm 处不动后再按 C'
             self.events.append((self.n, 'calfail'))
@@ -344,7 +394,6 @@ class EchoTrackerCore:
         self.x_off = self.p.x_cal_cm + self.sgn * self.phi * (100.0 * self.p.lam / (4 * np.pi))
         self.x_off_init = True
         self.cal_msg = '校准成功 |E|=%.4g（3 cm 处），近区门限 %.4g' % (self.cal['a'], self.a_near)
-        # 噪声底统计作废重采：进场瞬态可能污染过种子，且此后"作用距离门限"更有物理意义
         # 噪声底统计作废重采（进场瞬态可能污染过种子）；安静期残底 nf_hi 仍然有效，保留
         self.nf_min = 0.0
         self.nf_nblk = 0
@@ -353,8 +402,9 @@ class EchoTrackerCore:
 
     def _thr(self):
         p = self.p
+        nf_floor = p.k_nf * math.sqrt(max(self.nf, 1e-30)) if self.nf_nblk >= 1 else 0.0
         if self.nf_nblk >= 1:
-            lo = p.k_nf * math.sqrt(max(self.nf, 1e-30))
+            lo = nf_floor
             if self.nf_hi > 0.0:
                 lo = max(lo, p.k_res * math.sqrt(self.nf_hi))
         else:
@@ -362,7 +412,10 @@ class EchoTrackerCore:
         hi = lo * p.thr_ratio
         if self.cal:
             # 作用距离：幅度低于 range_cm 处的回波就判"手离开"；进入门限取其 1.25 倍
-            lim = self.cal['a'] * (p.path_l2(p.x_cal_cm) / p.path_l2(p.range_cm)) ** 2
+            gamma = p.nf_gamma if p.track_mode == 'nearfield' else 2.0
+            lim = self.cal['a'] * (p.path_l2(p.x_cal_cm) / p.path_l2(p.range_cm)) ** gamma
+            if p.track_mode == 'nearfield':
+                lim = max(lim, nf_floor)
             lo = max(lo, lim)
             hi = max(hi, 1.25 * lim)
         return lo, hi
@@ -370,8 +423,7 @@ class EchoTrackerCore:
     def _block_close(self, be):
         """一个 50 ms 块结束，块能量 be = mean|e|²：
         · 最小保持噪声底：新块更小则立即下压，否则以 τ=3 s 缓慢上浮（偶发强回波不会顶高门限，真实噪声升高 ~10 s 跟上）
-        · 残底最大保持：只在"已连续无目标 ≥20 块(1 s)"且这一块相对既有电平没有突跳(≤1.6 倍、连续 2 块)
-          时计入——手进场时判决尚未翻转，那些块是瞬态，不能进最大保持；15 s 衰减（只在无目标时调用）"""
+        · 残底最大保持：只在"已连续无目标 ≥20 块(1 s)"且这一块相对既有电平没有突跳时计入"""
         p = self.p
         if self.nf_nblk == 0 or be < self.nf_min:
             self.nf_min = be
@@ -380,6 +432,18 @@ class EchoTrackerCore:
         self.nf_nblk += 1
         self.nf = 1.8 * self.nf_min
         self.q_run += 1
+        if p.track_mode == 'nearfield':
+            # 近场模式：严防进场瞬态块污染 nf_hi，只在能量 ≤ 4 倍最小噪声底时才更新残底
+            if be <= 4.0 * max(self.nf_min, 1e-30):
+                self.q_ok += 1
+                if self.q_run >= 20 and self.q_ok >= 2:
+                    self.nf_hi = max(be, self.nf_hi * (1.0 - 0.05 / p.tau_res))
+                else:
+                    self.nf_hi *= (1.0 - 0.05 / p.tau_res)
+            else:
+                self.q_ok = 0
+                self.nf_hi *= (1.0 - 0.05 / p.tau_res)
+            return
         base = max(self.nf_hi, 2.0 * self.nf_min, 1e-30)
         self.q_ok = self.q_ok + 1 if be <= 1.6 * base else 0
         if self.q_run >= 20 and self.q_ok >= 2:
@@ -420,13 +484,19 @@ class EchoTrackerCore:
                 out['st'][i] = 0.0
                 continue
             # ① 杂波图
+            e = z - self.c
+            ae = abs(e)
             if not self.warm_done:
                 alpha = dt / 0.1
+            elif p.track_mode == 'nearfield':
+                # 近场模式：只在真正安静的空房间样本上慢速跟踪漂移，绝不吞掉缓慢靠近的手；有目标时完全冻结
+                if self.state == 0 and (self.nf_nblk < 5 or ae < 3.0 * math.sqrt(max(self.nf, 1e-30))):
+                    alpha = dt / p.tau_c_absent
+                else:
+                    alpha = 0.0
             else:
                 alpha = dt / (p.tau_c_absent if self.state == 0 else p.tau_c_present)
-            e = z - self.c
             self.c += alpha * e
-            ae = abs(e)
             self.a_sm += (dt / p.tau_a) * (ae - self.a_sm)
             if self.cal is not None and np.isfinite(self.x_trk):
                 # 距离-幅度模型：回波幅度应随 (l0/l2(x))² 变化，比值 r̂ 是慢变的反射强度因子
@@ -486,9 +556,9 @@ class EchoTrackerCore:
                 self.x_trk = float('nan')
                 self.cand = None
                 self.n_last_ok = -10 ** 9
-                # 重新进场（有校准）：绝对位置要重新确定——短时丢锁沿用原位置，否则等手停稳后按幅度粗估选圈
+                # 重新进场（相位模式+有校准）：短时丢锁沿用原位置，否则等手停稳后按幅度粗估选圈
                 self.re_had_ref = self.x_off_init
-                self.re_pending = self.cal is not None
+                self.re_pending = (self.cal is not None) and (p.track_mode != 'nearfield')
                 self.re_n = self.n + 50
                 self.t_still_run = 0.0
                 if self.re_pending:
@@ -520,7 +590,49 @@ class EchoTrackerCore:
                 else:
                     self.t_abs = 0.0
             out['st'][i] = self.state
-            # ④ 相位解缠
+            if p.track_mode == 'nearfield':
+                # ---- 近场幅度/耦合模式（433 MHz 等 <1 GHz 频段）：零 2π 模糊，瞬时定位 ----
+                valid = (self.state == 1 and self.a_sm >= 1.1 * self.thr_lo)
+                self.re_pending = False
+                self.anchored = False
+                if self.state == 1:
+                    if self.cal is not None:
+                        ratio = max(self.cal['a'] / max(self.a_sm, 1e-12), 0.15)
+                        l2 = l0 * (ratio ** (1.0 / p.nf_gamma))
+                        x = min(max(p.d_from_l2(l2), 0.5), p.range_cm)
+                    else:
+                        # 未校准也可立即看到相对距离并出声：回波/门限 ×1→35 cm, ×30→3 cm
+                        rr = max(self.a_sm / max(self.thr_lo, 1e-12), 1.0)
+                        x = min(max(35.0 - 32.0 * math.log10(rr) / math.log10(30.0), 2.0), 40.0)
+                    x_raw[i] = x
+                    self.x_prev = x
+                    self.x_trk = x
+                    self.x_hist.append((self.n, x))
+                    nmin_v = self.n - p.nf_vel_win * p.fs_n
+                    while self.x_hist and self.x_hist[0][0] < nmin_v:
+                        self.x_hist.popleft()
+                    if len(self.x_hist) >= 2 and (self.n - self.x_hist[0][0]) >= 20:
+                        n_old, x_old = self.x_hist[0]
+                        v_nf = (x_old - x) / ((self.n - n_old) * dt)   # 靠近为正 cm/s
+                    else:
+                        v_nf = 0.0
+                    out['v'][i] = v_nf
+                    out['fd'][i] = v_nf / kv
+                else:
+                    self.x_hist.clear()
+                    out['v'][i] = 0.0
+                    out['fd'][i] = 0.0
+                if self.cal_req:
+                    if valid:
+                        self.cal_buf.append((self.a_sm, e))
+                    if self.n - self.cal_n0 > 1.0 * p.fs_n:
+                        self.cal_req = False
+                        if len(self.cal_buf) > 400:
+                            self._apply_cal()
+                        else:
+                            self.cal_msg = '校准失败：1 秒内没有稳定检测到手（|E| 太小或没对准天线）'
+                continue
+            # ④ 相位解缠 (phase mode)
             # 幅度门：有目标、平滑幅度过门限、瞬时幅度没有相对包络突然塌陷（多径零点/丢样/相干干扰露头）
             ok = (self.state == 1 and self.a_sm >= 1.2 * self.thr_lo and ae >= p.inst_frac * self.env)
             valid = False                             # 本次样本是否已被"确认"（参与了解缠/锚定/校准采集）
