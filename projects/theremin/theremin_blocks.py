@@ -77,8 +77,8 @@ class Params:
         else:
             self.track_mode = track_mode
         # —— 近场幅度/耦合模式参数（<1 GHz 如 433 MHz：10 cm 外过渡到辐射区相位会转 50°-90°，须用完整复幅度 |e_sm|）——
-        self.nf_gamma = 2.5                        # |E| = a_cal * (l2(x_cal)/l2(x))^nf_gamma；按 A 两点标定自动拟合
-        self.tau_e_nf = 0.080                      # 近场复残差平滑时间常数 (s)：抑制 50 Hz 工频与宽带噪声
+        self.nf_gamma = 2.0                        # |E| = a_cal * (l2(x_cal)/l2(x))^nf_gamma；按 A 两点标定自动拟合
+        self.tau_e_nf = 0.035                      # 近场复残差平滑时间常数 (s)：快速跟手同时保持 >20 dB 50 Hz 抑制
         self.nf_vel_win = 0.080                    # 近场速度平滑窗口 (s)：v = -dx/dt
         # —— 杂波对消 / 检测 ——
         self.tau_c_absent = 0.30
@@ -131,14 +131,14 @@ class Params:
         # —— radar 模式显示门限 ——
         self.fd_motion = 2.0 * (self.v_motion_cm_s / 100.0) / self.lam
         if self.track_mode == 'nearfield':
-            # 近场模式下慢漂移跟踪，严禁快速吞掉正在靠近的手；实测 3 份人手日志 Pareto 最优参数
+            # 近场模式下平衡慢漂移跟踪与响应速度，防止热漂移锁死 state=1；
             # tau_nf_up 拉长到 600 s，避免手在 15-20 cm 逗留时把门限顶高
-            self.tau_c_absent = 8.0
+            self.tau_c_absent = 4.0
             self.tau_nf_up = 600.0
             self.k_nf = 2.8
             self.k_res = 2.2
             self.thr_ratio = 1.35
-            self.t_abs = 0.25
+            self.t_abs = 0.15
 
     def path_l2(self, d_cm):
         """手在两天线中点垂线上、距中点 d_cm 时的半路径长 (cm)：sqrt(d²+(s/2)²)。"""
@@ -416,8 +416,8 @@ class EchoTrackerCore:
             if self.nf_hi > 0.0:
                 lo = max(lo, p.k_res * math.sqrt(self.nf_hi))
             if p.track_mode == 'nearfield':
-                # 按直漏幅度比例加空房间慢漂移底线（0.34% |c| ≈ -49.4 dBc，3 份日志空房间 0% 误报且覆盖 10-20 cm）
-                lo = max(lo, 0.0034 * abs(self.c))
+                # 按直漏幅度比例加空房间慢漂移底线（0.85% |c| ≈ -41.4 dBc，容忍 AD9361 单通道热相位漂移并保留 70° 天线 10-20 cm 检出）
+                lo = max(lo, 0.0085 * abs(self.c))
         else:
             lo = 0.0 if self.cal else float('inf')     # 无噪底统计：未校准时先不判决
         hi = lo * p.thr_ratio
@@ -500,8 +500,8 @@ class EchoTrackerCore:
             if not self.warm_done:
                 alpha = dt / 0.1
             elif p.track_mode == 'nearfield':
-                # 近场模式：只在真正安静的空房间样本上慢速跟踪漂移（< 0.9*thr_lo），绝不吞掉缓慢靠近的手；有目标时完全冻结
-                if self.state == 0 and (self.nf_nblk < 5 or (np.isfinite(self.thr_lo) and abs(self.e_sm) < 0.9 * self.thr_lo)):
+                # 近场模式：无目标且低于进入门限时慢速跟踪漂移（< 0.95*thr_hi），防止漂移卡在门限下方后锁死；有目标时完全冻结
+                if self.state == 0 and (self.nf_nblk < 5 or (np.isfinite(self.thr_hi) and abs(self.e_sm) < 0.95 * self.thr_hi)):
                     alpha = dt / p.tau_c_absent
                 else:
                     alpha = 0.0
@@ -602,7 +602,8 @@ class EchoTrackerCore:
                     self.x_off_init = False
                 self.events.append((self.n, 'detect'))
             elif self.state == 0 and self.warm_done:
-                if self.thr_lo != float('inf') and self.a_sm < 0.5 * self.thr_lo:
+                clean_frac = 0.85 if p.track_mode == 'nearfield' else 0.5
+                if self.thr_lo != float('inf') and self.a_sm < clean_frac * self.thr_lo:
                     self.c_clean = self.c                  # 安静：持续记下干净杂波图
                     self.t_quiet += dt
                     if self.t_quiet > 2.0:                 # 已安静 2 s：场景若变过（有人坐下/挪动东西），以现在为新基线
