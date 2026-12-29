@@ -503,7 +503,7 @@ def _mk_trace():
             self.app = app
             self.setMinimumHeight(300)
 
-        def _panel(self, p, y0, hh, left, right, title, unit, lo, hi, data, color, ticks, lab_all=False):
+        def _panel(self, p, y0, hh, left, right, title, unit, lo, hi, data, color, ticks, lab_all=False, tick_fmt=None):
             n = self.NPTS
             pw = right - left
             p.setPen(QtGui.QColor('#d0d7de'))
@@ -513,8 +513,8 @@ def _mk_trace():
                 p.drawLine(QtCore.QPointF(left, yy), QtCore.QPointF(right, yy))
                 if lab_all or val != lo:                 # 底边刻度与下一面板的顶边刻度重叠：只画线不标数
                     p.setPen(QtGui.QColor(COL_DIM))
-                    p.drawText(QtCore.QRect(2, int(yy) - 9, int(left) - 8, 18), int(Qt.Qt.AlignRight | Qt.Qt.AlignVCenter),
-                               ('%.4g' % val))
+                    lab = tick_fmt(val) if tick_fmt else ('%.4g' % val)
+                    p.drawText(QtCore.QRect(2, int(yy) - 9, int(left) - 8, 18), int(Qt.Qt.AlignRight | Qt.Qt.AlignVCenter), lab)
                 p.setPen(QtGui.QColor('#d0d7de'))
             with np.errstate(invalid='ignore', divide='ignore'):
                 yv = y0 + hh - (data - lo) / float(hi - lo) * hh
@@ -593,8 +593,9 @@ def _mk_trace():
                 lo, hi = 10.0 ** lo10, 10.0 ** hi10
             else:
                 lo, hi, lo10, hi10 = 1e-4, 1.0, -4, 0
-            ticks = [10.0 ** k for k in range(int(lo10), int(hi10) + 1)]
-            self._panel(p, y3, hh, left, right, '回波幅度 |e|', '', lo, hi, a, '#6f42c1', ticks, lab_all=True)
+            ticks = list(range(int(lo10), int(hi10) + 1))
+            self._panel(p, y3, hh, left, right, '回波幅度 |e|（对数）', '', float(lo10), float(hi10), la, '#6f42c1',
+                        ticks, lab_all=True, tick_fmt=lambda v: '%.4g' % (10.0 ** v))
             thr = c.thr_lo
             if np.isfinite(thr) and lo <= thr <= hi:
                 yy = y3 + hh - (math.log10(thr) - lo10) / float(hi10 - lo10) * hh
@@ -1121,7 +1122,10 @@ class App(object):
         if self.tx.expired:
             self.tx.expired = False
             self._tx_burst_end('到时')
-            self.core.freeze('TX 静默 %.0f s（占空比）；重开后背景保留，手停稳即接上' % self.a.gap)
+            if self.a.ref == 'direct':
+                self.core.freeze('TX 静默 %.0f s（占空比）；重开后将用 1.5 s 重学背景，请先拿开手' % self.a.gap)
+            else:
+                self.core.freeze('TX 静默 %.0f s（占空比）；重开后背景保留，手停稳即接上' % self.a.gap)
             if self.a.renew and self.tx_total + 1.0 < self.a.total:
                 self.tx_next = time.time() + self.a.gap
             else:
@@ -1291,7 +1295,7 @@ class App(object):
         c = self.core
         if c.cal_msg != self.cal_msg_seen:              # 校准/重学有结果了：提示行跟着更新
             self.cal_msg_seen = c.cal_msg
-            if c.cal_msg.startswith('校准成功') or c.cal_msg.startswith('校准失败'):
+            if c.cal_msg.startswith(('校准成功', '校准失败', '背景学习完成', '⚠ 背景偏高')):
                 self.last_event = '%.2fs  %s' % (self.n / FS_NB, c.cal_msg)
         parts = [self.core.cal_msg]
         if self.a.mode in ('sim', 'replay'):

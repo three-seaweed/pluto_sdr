@@ -77,7 +77,8 @@ class Params:
         else:
             self.track_mode = track_mode
         # —— 近场幅度/耦合模式参数（<1 GHz 如 433 MHz：手距 2–30 cm 为电抗近场，相位仅转 ~20°，幅度跨越 10+ 倍）——
-        self.nf_gamma = 2.0                        # |E| = a_cal * (l2(x_cal)/l2(x))^nf_gamma；按 A 两点标定自动拟合
+        self.nf_gamma = 2.5                        # |E| = a_cal * (l2(x_cal)/l2(x))^nf_gamma；按 A 两点标定自动拟合
+        self.tau_e_nf = 0.060                      # 近场复残差平滑时间常数 (s)：抑制 50 Hz 工频与宽带噪声
         self.nf_vel_win = 0.080                    # 近场速度平滑窗口 (s)：v = -dx/dt
         # —— 杂波对消 / 检测 ——
         self.tau_c_absent = 0.30
@@ -137,7 +138,7 @@ class Params:
             self.k_nf = 3.0
             self.k_res = 2.5
             self.thr_ratio = 1.4
-            self.t_abs = 0.12
+            self.t_abs = 0.25
 
     def path_l2(self, d_cm):
         """手在两天线中点垂线上、距中点 d_cm 时的半路径长 (cm)：sqrt(d²+(s/2)²)。"""
@@ -193,6 +194,7 @@ class EchoTrackerCore:
         self.blk_n = 0
         self.t_quiet = 0.0
         self.a_sm = 0.0
+        self.e_sm = 0j                             # 近场模式复残差平滑值（用于匹配滤波投影）
         self.env = 0.0                             # 幅度包络（见 process ②）
         self.x_prev = float('nan')
         self.x_trk = float('nan')                  # 最近一次跟踪到的位置（给幅度模型用）
@@ -414,8 +416,9 @@ class EchoTrackerCore:
             if self.nf_hi > 0.0:
                 lo = max(lo, p.k_res * math.sqrt(self.nf_hi))
             if p.track_mode == 'nearfield':
-                # 按直漏幅度比例加空房间慢漂移底线（0.65% |c| ≈ -44 dBc），隔离 30 s 温漂且远低于 5 cm 手回波
-                lo = max(lo, 0.0065 * abs(self.c))
+                # 按直漏幅度比例加空房间慢漂移底线：已校准用匹配滤波投影更干净(0.40%)，未校准用复幅度(0.48%)
+                k_drift = 0.0040 if self.cal is not None else 0.0048
+                lo = max(lo, k_drift * abs(self.c))
         else:
             lo = 0.0 if self.cal else float('inf')     # 无噪底统计：未校准时先不判决
         hi = lo * p.thr_ratio
@@ -499,14 +502,26 @@ class EchoTrackerCore:
                 alpha = dt / 0.1
             elif p.track_mode == 'nearfield':
                 # 近场模式：只在真正安静的空房间样本上慢速跟踪漂移（< 0.8*thr_lo），绝不吞掉缓慢靠近的手；有目标时完全冻结
-                if self.state == 0 and (self.nf_nblk < 5 or (np.isfinite(self.thr_lo) and ae < 0.8 * self.thr_lo)):
+                if self.state == 0 and (self.nf_nblk < 5 or (np.isfinite(self.thr_lo) and abs(self.e_sm) < 0.8 * self.thr_lo)):
                     alpha = dt / p.tau_c_absent
                 else:
                     alpha = 0.0
             else:
                 alpha = dt / (p.tau_c_absent if self.state == 0 else p.tau_c_present)
             self.c += alpha * e
-            self.a_sm += (dt / p.tau_a) * (ae - self.a_sm)
+            if p.track_mode == 'nearfield':
+                self.e_sm += (dt / p.tau_e_nf) * (e - self.e_sm)
+                if self.cal is not None:
+                    # 匹配滤波：投影到校准时记录的手回波矢量方向，压制正交温漂与噪声
+                    u_hr = math.cos(self.cal['phi'])
+                    u_hi = math.sin(self.cal['phi'])
+                    a_eff = max(0.0, self.e_sm.real * u_hr + self.e_sm.imag * u_hi)
+                else:
+                    a_eff = abs(self.e_sm)
+                self.a_sm = a_eff
+            else:
+                a_eff = ae
+                self.a_sm += (dt / p.tau_a) * (ae - self.a_sm)
             if self.cal is not None and np.isfinite(self.x_trk):
                 # 距离-幅度模型：回波幅度应随 (l0/l2(x))² 变化，比值 r̂ 是慢变的反射强度因子
                 am = self.cal['a'] * (l0 / np.sqrt(self.x_trk * self.x_trk + h2)) ** 2
@@ -526,7 +541,7 @@ class EchoTrackerCore:
                     tau_dec = min(max(tau_phys, 0.02), p.tau_env_hold)
                 self.env += (dt / tau_dec) * (ae - self.env)
             # 每 50 ms 一块的残差能量：记下"最安静"那一块结束时的杂波图（启动阶段手已在场也能拿到干净快照）
-            self.blk_e += ae * ae
+            self.blk_e += (a_eff * a_eff) if p.track_mode == 'nearfield' else (ae * ae)
             self.blk_n += 1
             if self.blk_n >= 50:
                 be = self.blk_e / self.blk_n
@@ -549,6 +564,7 @@ class EchoTrackerCore:
             if not self.warm_done and self.n >= p.warm * p.fs_n:
                 self.warm_done = True
                 self.c_clean = self.c
+                warned = False
                 if p.track_mode == 'nearfield':
                     c_abs = abs(self.c)
                     if c_abs > 1e-3:                 # 忽略 TX 静默期间的纯底噪（~1e-5）
@@ -556,8 +572,14 @@ class EchoTrackerCore:
                             self.c_abs_ref = c_abs
                         elif c_abs > 1.025 * self.c_abs_ref:
                             self.cal_msg = '⚠ 背景偏高（学习时手可能未拿开，方向会反转）：请拿开手按 R 重学'
+                            warned = True
                         elif c_abs < self.c_abs_ref:
                             self.c_abs_ref = c_abs
+                if not warned:
+                    if self.cal is None:
+                        self.cal_msg = '背景学习完成；把手掌放到 %.0f cm 处按 C 校准' % p.x_cal_cm
+                    else:
+                        self.cal_msg = '背景学习完成（已保留校准），可直接演奏'
             self.thr_lo, self.thr_hi = self._thr()
             if not self.warm_done:
                 self.state = 0
@@ -645,7 +667,7 @@ class EchoTrackerCore:
                     out['fd'][i] = 0.0
                 if self.cal_req:
                     if valid:
-                        self.cal_buf.append((self.a_sm, e))
+                        self.cal_buf.append((self.a_sm, self.e_sm))
                     if self.n - self.cal_n0 > 1.0 * p.fs_n:
                         self.cal_req = False
                         if len(self.cal_buf) > 400:
