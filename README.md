@@ -27,8 +27,16 @@
 cd projects/theremin
 /usr/bin/python3 theremin.py status
 /usr/bin/python3 theremin.py survey --freq 433.65e6
-/usr/bin/python3 theremin.py play --freq 433.65e6 --ant-sep 2.5 --txgain -40 --rxgain 35
+/usr/bin/python3 theremin.py play --freq 433.60e6 --ant-sep 2.5 --txgain -40 --rxgain 40
 ```
+
+## 当前进展
+
+- **板级 bring-up 与验证**：完成 Zynq-7020 + AD9361 启动链路、Linux/IIO 通信、433 MHz / 2.4 GHz 只收不发环境扫描及 WiFi OFDM 信道接收验证（见 `docs/reports/`）。
+- **SDR 特雷门琴（单通道 `433.60 MHz` 近场模式，无需 RX2）**：
+  - 已完成多轮人手实测迭代（修复 cyclic TX DMA 掉线、杂波图吞手、热漂移锁死、过渡区相位旋转丢信号等核心问题）；
+  - 双 433 MHz 胶棒天线张开至 **~70° V 字形**、合规 `txgain=-40 dB` 下，已验证空房间 `0%` 误报、近→远快速拉离干净掉锁、稳定工作区约 `1–20 cm`；
+  - `test_tracker.py` 10/10 场景通过，详见 `projects/theremin/ENV_AND_CODE_REVIEW.md` 第 7 节。
 
 详细操作与测试环境分析见：
 - `projects/theremin/特雷门琴_现场操作指导.md`
