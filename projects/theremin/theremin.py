@@ -370,7 +370,9 @@ def _mk_readout():
             located = st > 0.5 and np.isfinite(x)
             pending = st > 0.5 and c.re_pending
             # ---- 状态徽标 ----
-            if st > 0.5 and not pending:
+            if not c.warm_done:
+                st_txt, st_col = '学习空房间背景中·请拿开手', COL_WARN
+            elif st > 0.5 and not pending:
                 st_txt, st_col = ('已定位' if c.cal is not None else '相对模式'), COL_ACC
             elif pending:
                 st_txt, st_col = '有回波·等待停稳定位', COL_WARN
@@ -462,7 +464,12 @@ def _mk_readout():
                 p.setPen(QtGui.QColor('#30363d'))
                 for xx in range(int(sx(fade)), int(sx(pr.fade2_cm)), 6):
                     p.drawLine(QtCore.QPointF(xx, ruler_top + 28), QtCore.QPointF(xx, ruler_top + 32))
-            if located and not pending:
+            if not c.warm_done:
+                p.setPen(QtGui.QColor(COL_WARN))
+                p.setFont(Qt.QFont('Sans', 10))
+                p.drawText(QtCore.QRect(int(px0), ruler_top - 2, int(px1 - px0), 18), int(Qt.Qt.AlignHCenter | Qt.Qt.AlignVCenter),
+                           '正在学习背景（约 1.5 秒），请先让手离开天线…')
+            elif located and not pending:
                 xp = min(max(sx(x), px0), px1)
                 col = COL_ACC if c.cal is not None else COL_WARN
                 p.setPen(QtGui.QColor(col))

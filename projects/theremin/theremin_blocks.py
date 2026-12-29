@@ -130,11 +130,13 @@ class Params:
         # —— radar 模式显示门限 ——
         self.fd_motion = 2.0 * (self.v_motion_cm_s / 100.0) / self.lam
         if self.track_mode == 'nearfield':
-            # 近场模式下慢漂移跟踪，严禁快速吞掉正在靠近的手；实测单通道底噪 -52 dBc，门限取合理倍数
-            self.tau_c_absent = 30.0
-            self.k_nf = 4.0
-            self.k_res = 3.5
-            self.thr_ratio = 1.5
+            # 近场模式下慢漂移跟踪，严禁快速吞掉正在靠近的手；实测单通道底噪 -52 dBc
+            # tau_nf_up 拉长到 600 s，避免手在 15-20 cm 逗留时把门限顶高到 5 cm 截断
+            self.tau_c_absent = 12.0
+            self.tau_nf_up = 600.0
+            self.k_nf = 3.0
+            self.k_res = 2.5
+            self.thr_ratio = 1.4
             self.t_abs = 0.12
 
     def path_l2(self, d_cm):
@@ -185,6 +187,7 @@ class EchoTrackerCore:
         self.c = 0j
         self.c_clean = None                         # 最近一次"安静期"的杂波图（见 ①）
         self.c_min = None                          # 最"安静"时段（残差能量最小的 50 ms 块）结束时的杂波图快照
+        self.c_abs_ref = None                      # 近场模式：首次干净空房间 |c| 参考（检测带手重学背景导致反转）
         self.e_min = float('inf')
         self.blk_e = 0.0
         self.blk_n = 0
@@ -244,11 +247,12 @@ class EchoTrackerCore:
 
     # ---------------- 运行时控制（GUI 按键 / CLI 调用）----------------
     def soft_reset(self, msg='已重学背景（保留校准）；手拿开 2 秒后再放回来'):
-        """TX 重新开启 / 按 R：清掉杂波图、噪底统计、解缠状态重新学习，但保留校准（背景的绝对相位只取决于
-        收发天线与周围物体的几何，与 TX 是否开关无关——这一点由 RX2 相干参考保证）。"""
-        cal, a_near = self.cal, self.a_near
+        """TX 重新开启 / 按 R：清掉杂波图、噪底统计、解缠状态重新学习，但保留校准与干净空房间 |c| 参考。"""
+        cal, a_near, c_abs_ref = self.cal, self.a_near, self.c_abs_ref
+        if c_abs_ref is not None and c_abs_ref < 1e-3:
+            c_abs_ref = None
         self.reset()
-        self.cal, self.a_near = cal, a_near
+        self.cal, self.a_near, self.c_abs_ref = cal, a_near, c_abs_ref
         self.cal_msg = msg
 
     def freeze(self, msg='TX 静默：跟踪已冻结'):
@@ -402,11 +406,16 @@ class EchoTrackerCore:
 
     def _thr(self):
         p = self.p
+        if p.track_mode == 'nearfield' and self.nf_nblk < 1:
+            return float('inf'), float('inf')       # 绝不在未测得噪底时回退到 lo=0 触发空房间假检出
         nf_floor = p.k_nf * math.sqrt(max(self.nf, 1e-30)) if self.nf_nblk >= 1 else 0.0
         if self.nf_nblk >= 1:
             lo = nf_floor
             if self.nf_hi > 0.0:
                 lo = max(lo, p.k_res * math.sqrt(self.nf_hi))
+            if p.track_mode == 'nearfield':
+                # 按直漏幅度比例加空房间慢漂移底线（0.65% |c| ≈ -44 dBc），隔离 30 s 温漂且远低于 5 cm 手回波
+                lo = max(lo, 0.0065 * abs(self.c))
         else:
             lo = 0.0 if self.cal else float('inf')     # 无噪底统计：未校准时先不判决
         hi = lo * p.thr_ratio
@@ -489,8 +498,8 @@ class EchoTrackerCore:
             if not self.warm_done:
                 alpha = dt / 0.1
             elif p.track_mode == 'nearfield':
-                # 近场模式：只在真正安静的空房间样本上慢速跟踪漂移，绝不吞掉缓慢靠近的手；有目标时完全冻结
-                if self.state == 0 and (self.nf_nblk < 5 or ae < 3.0 * math.sqrt(max(self.nf, 1e-30))):
+                # 近场模式：只在真正安静的空房间样本上慢速跟踪漂移（< 0.8*thr_lo），绝不吞掉缓慢靠近的手；有目标时完全冻结
+                if self.state == 0 and (self.nf_nblk < 5 or (np.isfinite(self.thr_lo) and ae < 0.8 * self.thr_lo)):
                     alpha = dt / p.tau_c_absent
                 else:
                     alpha = 0.0
@@ -531,12 +540,24 @@ class EchoTrackerCore:
                         self._block_close(be)
                     else:
                         self.q_run = 0
+                elif p.track_mode == 'nearfield' and self.n >= int(0.67 * p.warm * p.fs_n):
+                    # 近场模式：预热后 0.5 s（杂波图已收敛）提前采噪底，确保 warm_done 瞬间 nf_nblk >= 8
+                    self._block_close(be)
             e_out[i] = e
             out['a'][i] = self.a_sm
             # ③ 噪声底 / 门限 / 有无目标
             if not self.warm_done and self.n >= p.warm * p.fs_n:
                 self.warm_done = True
                 self.c_clean = self.c
+                if p.track_mode == 'nearfield':
+                    c_abs = abs(self.c)
+                    if c_abs > 1e-3:                 # 忽略 TX 静默期间的纯底噪（~1e-5）
+                        if self.c_abs_ref is None:
+                            self.c_abs_ref = c_abs
+                        elif c_abs > 1.025 * self.c_abs_ref:
+                            self.cal_msg = '⚠ 背景偏高（学习时手可能未拿开，方向会反转）：请拿开手按 R 重学'
+                        elif c_abs < self.c_abs_ref:
+                            self.c_abs_ref = c_abs
             self.thr_lo, self.thr_hi = self._thr()
             if not self.warm_done:
                 self.state = 0
