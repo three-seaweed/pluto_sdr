@@ -259,9 +259,10 @@ class IioRxSource(gr.sync_block):
 class TxCw:
     """TX 连续波。波形 = A·exp(j·2π·f_off·n/fs)，n = fs/f_off 个样本恰好一个周期 → 硬件无缝循环。
     channels=(0,1) 只推 TX1；加 (2,3) 同时推 TX2（例如 TX2→电缆→RX2 做有线参考）。
-    stop(): 写入全零再 push 一次（cyclic 重启为静默），然后销毁缓冲区。"""
+    重要：libiio cyclic buffer 每个 buffer 只允许 push 一次，重复 push 会打死内核 TX DMA！
+    因此 off() 直接销毁 buffer，on() 重新创建并单次 push。"""
 
-    def __init__(self, uri=URI, fs=2.5e6, f_off=1000.0, amp=32000.0, channels=(0, 1)):
+    def __init__(self, uri=URI, fs=2.5e6, f_off=1000.0, amp=32000.0, channels=(0, 1), start=True):
         self.li = LibIio()
         self.lib = self.li.lib
         self.n = int(round(fs / f_off))
@@ -275,20 +276,16 @@ class TxCw:
             # 只推 TX1 时沿用战役里验证过的 2 通道格式；TX2 也要时才开 4 通道
             if self.lib.iio_channel_get_id(ch) in ids:
                 self.lib.iio_channel_enable(ch)
-        self.buf = self.lib.iio_device_create_buffer(self.dev, self.n, True)   # cyclic
-        if not self.buf:
-            raise RuntimeError('TX create_buffer failed')
         self.raw = self._wave(fs, f_off, amp)
-        ptr = self.lib.iio_buffer_first(self.buf, self.lib.iio_device_get_channel(self.dev, 0))
-        ctypes.memmove(ptr, self.raw.tobytes(), self.raw.nbytes)
-        r = self.lib.iio_buffer_push(self.buf)
-        if r < 0:
-            raise RuntimeError('TX push failed (%d)' % r)
-        self.emitting = True                      # 布尔：当前是否在辐射（方法 on()/off() 与它无关）
+        self.buf = None
+        self.emitting = False                     # 布尔：当前是否在辐射（方法 on()/off() 与它无关）
         self.alive = True
         self.expired = False
-        self.t_on = time.time()
+        self.t_on = 0.0
+        self.t_off = 0.0
         self.lock = threading.RLock()
+        if start:
+            self.on()
 
     def _wave(self, fs, f_off, amp):
         n = np.arange(self.n)
@@ -298,45 +295,63 @@ class TxCw:
             raw[:, c] = np.round(s.real if c % 2 == 0 else s.imag).astype(np.int16)
         return raw
 
-    def set_wave(self, raw):
-        """改写 cyclic 缓冲区内容并重新 push（硬件无缝切到新内容）。返回是否成功。"""
+    def _start_buf(self, raw):
+        """创建全新 cyclic 缓冲区并仅 push 一次（避免对已 push 的 cyclic buffer 重复 push 打死 DMA）。"""
         with self.lock:
-            try:
-                ptr = self.lib.iio_buffer_first(self.buf, self.lib.iio_device_get_channel(self.dev, 0))
-                ctypes.memmove(ptr, np.ascontiguousarray(raw).tobytes(), raw.nbytes)
-                return self.lib.iio_buffer_push(self.buf) >= 0
-            except Exception as e:
-                print('[TxCw] set_wave failed: %r' % (e,), flush=True)
-                return False
+            if self.buf is not None:
+                try:
+                    self.lib.iio_buffer_destroy(self.buf)
+                except Exception:
+                    pass
+                self.buf = None
+            buf = self.lib.iio_device_create_buffer(self.dev, self.n, True)   # cyclic
+            if not buf:
+                raise RuntimeError('TX create_buffer failed')
+            ptr = self.lib.iio_buffer_first(buf, self.lib.iio_device_get_channel(self.dev, 0))
+            data = np.ascontiguousarray(raw)
+            ctypes.memmove(ptr, data.tobytes(), data.nbytes)
+            r = self.lib.iio_buffer_push(buf)
+            if r < 0:
+                try:
+                    self.lib.iio_buffer_destroy(buf)
+                except Exception:
+                    pass
+                raise RuntimeError('TX push failed (%d)' % r)
+            self.buf = buf
 
     def off(self):
-        """TX 静默（输出全零；缓冲区保留，on() 可立即恢复）。"""
-        if not self.emitting:
-            return
-        self.set_wave(np.zeros_like(self.raw))
-        self.emitting = False
-        self.t_off = time.time()
+        """TX 静默：销毁 cyclic 缓冲区（board_ctl 已清零 8 个 DDS scale 寄存器，DAC 输出为真零）。"""
+        with self.lock:
+            if self.buf is not None:
+                try:
+                    self.lib.iio_buffer_destroy(self.buf)
+                except Exception:
+                    pass
+                self.buf = None
+            if self.emitting:
+                self.emitting = False
+                self.t_off = time.time()
 
     def on(self):
-        if self.emitting:
-            return
-        self.set_wave(self.raw)
-        self.emitting = True
-        self.t_on = time.time()
-        self.expired = False
+        """启动 TX：若当前未在发射，则新建 cyclic 缓冲区并单次 push。"""
+        with self.lock:
+            if self.emitting and self.buf is not None:
+                return
+            self._start_buf(self.raw)
+            self.emitting = True
+            self.t_on = time.time()
+            self.expired = False
 
     def stop(self):
         self.off()
         self.alive = False
         with self.lock:
-            try:
-                self.lib.iio_buffer_destroy(self.buf)
-            except Exception:
-                pass
-            try:
-                self.lib.iio_context_destroy(self.ctx)
-            except Exception:
-                pass
+            if getattr(self, 'ctx', None):
+                try:
+                    self.lib.iio_context_destroy(self.ctx)
+                except Exception:
+                    pass
+                self.ctx = None
 
 
 class TxWatchdog(threading.Thread):

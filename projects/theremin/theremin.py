@@ -1045,8 +1045,8 @@ class App(object):
     def tx_start_first(self):
         a = self.a
         chans = (0, 1, 2, 3) if a.ref == 'wired' else (0, 1)
-        self.tx = iio_gr.TxCw(a.uri, fs=FS_RF, f_off=F_OFF, amp=32000.0, channels=chans)
-        self.tx.emitting = False                     # 缓冲区在跑，但 TX 仍是满衰减
+        # start=False：先设好 TX 增益，再由 _tx_arm() 创建 cyclic buffer 并单次 push
+        self.tx = iio_gr.TxCw(a.uri, fs=FS_RF, f_off=F_OFF, amp=32000.0, channels=chans, start=False)
         ok, txt = self._bc_sync(['txgain', '--db', a.txgain, '--freq', a.freq])
         if not ok:
             self.tx.stop()
@@ -1055,21 +1055,18 @@ class App(object):
         self._tx_arm()
 
     def _tx_arm(self):
-        self.tx.t_on = time.time()
         self.tx.on()
+        time.sleep(0.15)                             # 等待真实载波流经窄带链路后再重置学习窗口
         self.wd = iio_gr.TxWatchdog(self.tx, self.a.cap)
         self.wd.start()
         self.tx_on = True
         self.tx_t0 = time.time()
         self.tx_next = None
-        if self.core.warm_done:
-            if self.a.ref == 'direct':
-                # 单通道直连模式下 cyclic DMA 重启可能改变 F_OFF 相对 RX 的初相，必须重学背景（保留校准幅度）
-                self.core.soft_reset('TX 已重开（单通道直连）：正在重学背景（请手离开 1.5 秒）')
-            else:
-                self.core.resume('TX 已重开：背景/校准已保留，手停稳 0.25 s 即恢复定位')
+        if self.a.ref == 'direct' or not self.core.warm_done:
+            # 单通道直连模式（或首次开启尚未完成预热）：确保 1.5 s 预热全程采样真实 TX 载波，不被 TX 静默噪声污染
+            self.core.soft_reset('TX 已开启（单通道直连）：正在学习背景 1.5 秒，请先让手离开天线')
         else:
-            self.core.resume('TX 已开启：手先拿开 2 秒，再放到 3 cm 处按 C 校准')
+            self.core.resume('TX 已重开：背景/校准已保留，手停稳 0.25 s 即恢复定位')
         print('*** TX 开始辐射 %s：%.1f MHz，hardwaregain %.1f dB，上限 %.0f s（%s 到时）' % (
             datetime.datetime.now().strftime('%H:%M:%S'), self.a.freq / 1e6, self.a.txgain, self.a.cap,
             '自动续开' if self.a.renew else '不续开'))
@@ -1137,8 +1134,8 @@ class App(object):
             self.tx.stop()
             self.tx = None
         if self.board_mode:
-            ok, txt = self._bc_sync(['txoff'], timeout=60)
-            print('   %s' % ('TX 已置静并回读确认' if ok else '!!! TX 置静回读失败，请手动执行 board_ctl.py txoff'))
+            ok, txt = self._bc_sync(['txoff', '--powerdown'], timeout=60)
+            print('   %s' % ('TX 已置静并回读确认' if ok else '!!! TX 置静回读失败，请手动执行 board_ctl.py txoff --powerdown'))
 
     def _rssi_check_async(self):
         """发射间隙的中程占用复查（准则 P2"后扫"的轻量版）：每次 TX 进入静默且近期不会重开时，
